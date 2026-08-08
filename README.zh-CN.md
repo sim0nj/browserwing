@@ -3,10 +3,30 @@
 </p>
 
 <p align="center">
-  <a href="./README.md">English</a> · 简体中文 · <a href="./README.ja.md">日本語</a> · <a href="./README.es.md">Español</a> · <a href="./README.pt.md">Português</a>
+  <img alt="Go" src="https://img.shields.io/badge/Go-1.21%2B-00ADD8?logo=go&logoColor=white" />
+  <img alt="npm" src="https://img.shields.io/npm/v/browserwing?color=CB3837&logo=npm" />
+  <img alt="License" src="https://img.shields.io/github/license/browserwing/browserwing" />
+  <img alt="Scripts" src="https://img.shields.io/badge/%E5%86%85%E7%BD%AE%E8%84%9A%E6%9C%AC-78-brightgreen" />
+  <img alt="MCP" src="https://img.shields.io/badge/MCP-Model%20Context%20Protocol-7B61FF" />
+</p>
+
+<p align="center">
+  <a href="./README.md">English</a> · 简体中文 · <a href="./README.ja.md">日本语</a> · <a href="./README.es.md">Espanol</a> · <a href="./README.pt.md">Portugues</a>
 </p>
 
 <p align="center"><a href="https://browserwing.com">browserwing.com</a></p>
+
+> **一条命令，把任意网站变成结构化数据。** 浏览器自动化平台，78 个内置脚本（10 大分类）、CLI 直出 JSON、MCP & Skills 协议支持、可视化录制。
+
+```bash
+# 30 秒上手
+npm install -g browserwing && browserwing --port 8080
+
+# 一条命令获取数据
+browserwing run github-trending
+browserwing run bilibili-hot
+browserwing run hackernews-top | jq '.[0:5]'
+```
 
 ## 特性亮点
 
@@ -28,7 +48,32 @@
 
 <img width="600" alt="BrowserWing Homepage" src="https://raw.githubusercontent.com/browserwing/browserwing/main/docs/assets/screenshot_homepage.png">
 
+## ❤️ 赞助商
+
+> 想出现在这里?请联系:chg80333@gmail.com | 微信:mongorz
+
+<details open>
+<summary>赞助商</summary>
+
+[![Swiftproxy](assets/sponsors/swiftproxy-cn.png)](https://www.swiftproxy.net/?ref=browserwing)
+
+[Swiftproxy](https://www.swiftproxy.net/?ref=browserwing) 提供 9000万+ 高质量住宅代理和静态住宅代理,专为 AI Agent、浏览器自动化、网页数据采集和多账号管理场景打造。凭借全球 IP 覆盖、稳定会话和可靠的代理基础设施,Swiftproxy 帮助开发者构建更稳定的自动化环境,降低 IP 限制风险。动态住宅代理流量购买后不过期,使用前持续有效,并支持免费测试。BrowserWing 用户使用优惠码 **`PROXY90`** 可享 9 折优惠。
+
+---
+
+</details>
+
 ## 快速开始
+
+### 让 AI 帮你安装
+
+只需将以下内容发送给你的 AI 助手（OpenClaw、Cursor、Claude Code 等）：
+
+> **"帮我安装下 browserwing，根据 https://raw.githubusercontent.com/browserwing/browserwing/main/INSTALL.md"**
+
+AI 会自动阅读安装指南，帮你完成安装、配置、Chrome 环境检查和 Skill 集成。
+
+---
 
 ### 方式 A — 通过包管理器安装（推荐）
 
@@ -150,7 +195,38 @@ make package
 "访问淘宝，搜索 'MacBook'，提取前 5 个商品的价格"
 ```
 
-### 3. 直接使用 AI Agent
+### 3. CLI 模式（Agent 友好）
+
+BrowserWing 内置 CLI，专为 AI Agent 和 Shell 管道设计。直接在终端运行脚本获取结构化数据，默认无头模式（不弹浏览器窗口）。
+
+```bash
+# 列出所有可用脚本（JSON 格式，方便 Agent 解析）
+browserwing ls --format=json
+
+# 运行内置脚本，直接获取 JSON 数据
+browserwing run bilibili-hot
+browserwing run github-trending
+browserwing run hackernews-top
+
+# 传参运行
+browserwing run jd-search --keyword="机械键盘"
+
+# 管道组合
+browserwing run sinafinance-rank --format=csv > stocks.csv
+browserwing run hackernews-top | jq '.[0:5]'
+
+# 需要看浏览器操作过程时加 --no-headless
+browserwing run zhihu-hot --no-headless
+```
+
+**78 个预置脚本**，覆盖 10 大分类（技术、社交、资讯、财经、娱乐、购物、求职、阅读、学术、搜索等），开箱即用。
+
+**AI Agent 典型调用流程：**
+1. `browserwing ls --format=json` — 发现可用脚本及其参数
+2. `browserwing run <脚本名> --key=value` — 执行脚本获取结构化 JSON 数据
+3. 解析输出进行后续处理
+
+### 4. 直接使用 AI Agent
 
 使用 BrowserWing 内置的 AI Agent 进行即时浏览器自动化：
 
@@ -221,6 +297,54 @@ curl -X POST 'http://localhost:8080/api/v1/scripts/export/skill' \
 - 使用语义提取进行数据解析
 - 构建智能体驱动的自动化工作流
 
+### 使用 CloakBrowser 实现高级反爬
+
+BrowserWing 支持集成 [CloakBrowser](https://github.com/CloakHQ/CloakBrowser) — 一个具有源码级指纹补丁的 stealth Chromium 二进制文件，可通过所有主流爬虫检测测试。
+
+**为什么使用 CloakBrowser？**
+- 49-57 个 C++ 源码级补丁（canvas、WebGL、audio、fonts、GPU、WebRTC 等）
+- 通过 Cloudflare Turnstile、FingerprintJS、BrowserScan、reCAPTCHA v3
+- 可作为标准 Chromium 的直接替代品
+
+**配置步骤：**
+
+1. 安装 CloakBrowser：
+```bash
+pip install cloakbrowser
+python -c "from cloakbrowser import ensure_binary; ensure_binary()"
+```
+
+2. 启动 CloakBrowser 的 `cloakserve` CDP 服务器：
+```bash
+python /path/to/cloakbrowser/bin/cloakserve --port=9222 --headless=false
+```
+
+3. 配置 BrowserWing 使用 CloakBrowser 的 CDP 端点。在 `config.toml` 中添加：
+```toml
+[browser]
+ControlURL = "http://localhost:9222"
+```
+
+或设置环境变量 `BROWSER_CONTROL_URL`：
+```bash
+export BROWSER_CONTROL_URL="http://localhost:9222"
+browserwing --port 8080
+```
+
+4. **重要提示：** CloakBrowser 在二进制层面处理指纹伪造，与 BrowserWing 的 JS 层 stealth 模式冲突。使用 CloakBrowser 时，请在浏览器配置中设置 `use_stealth = false`，或通过环境变量 `USE_STEALTH` 禁用 BrowserWing 的 JS stealth 注入。
+
+**工作原理：**
+- `cloakserve` 是一个 CDP 多路复用器，每个指纹 seed 对应一个独立的 Chrome 进程
+- 每个 Chrome 进程都内置了编译好的指纹补丁（无需 JS 注入）
+- BrowserWing 通过 HTTP 连接到 `cloakserve`，自动解析 WebSocket URL，通过标准 CDP 控制浏览器
+- Cookie 持久化和会话管理与普通 Chrome 相同
+
+**主要优势：**
+- 比 JS 级 stealth 注入更强的爬虫检测对抗能力
+- 基于 seed 的稳定指纹（跨会话一致）
+- 内置原生 SOCKS5 代理和基于 geoip 的时区/语言检测
+- 兼容 Playwright、Puppeteer、LangChain、browser-use 和 BrowserWing
+
 ### HTTP API 参考
 
 BrowserWing 提供 26+ 个 RESTful 端点用于编程式浏览器控制：
@@ -248,6 +372,25 @@ BrowserWing 提供 26+ 个 RESTful 端点用于编程式浏览器控制：
 
 **完整文档**：详细的端点规范请参阅 `docs/EXECUTOR_HTTP_API.md`
 
+### CLI 退出码
+
+CLI 使用结构化退出码，方便 AI Agent 集成：
+
+| 退出码 | 含义 |
+|--------|------|
+| 0 | 成功 |
+| 1 | 一般错误 |
+| 2 | 服务连接失败 |
+| 3 | 脚本未找到 |
+| 4 | 脚本执行失败 |
+| 64 | 参数错误 |
+
+设置 `BROWSERWING_JSON_ERRORS=1` 可在 stderr 获取 JSON 格式的错误信息。
+
+## Star History
+
+[![Star History Chart](https://api.star-history.com/svg?repos=browserwing/browserwing&type=Date)](https://star-history.com/#browserwing/browserwing&Date)
+
 ## 参与贡献
 
 欢迎提交 Issue 和 PR，请附上复现步骤或清晰的动机。新特性建议请在讨论区提出，描述使用场景与预期结果。
@@ -261,7 +404,7 @@ BrowserWing 提供 26+ 个 RESTful 端点用于编程式浏览器控制：
 
 扫码加入微信群：
 
-<img width="150" alt="BrowserWing 微信群" src="https://raw.githubusercontent.com/browserwing/browserwing/main/docs/assets/wechat_group.jpg">
+<img width="150" alt="BrowserWing 微信群" src="https://quick.go-admin.cn/ai/article/browserwing_wechat_group.jpg">
 
 ## 致谢
 

@@ -5,7 +5,7 @@ import { useState, useRef, useEffect } from 'react'
 import { useTheme } from '../contexts/ThemeContext'
 import { CURRENT_VERSION, fetchLatestVersion, hasNewVersion, isVersionDismissed, dismissVersion, VersionInfo } from '../utils/version'
 import VersionUpdateDialog from './VersionUpdateDialog'
-import { logout, checkAuth } from '../api/client'
+import { logout, checkAuth, getAppVersion } from '../api/client'
 
 export default function Layout() {
   const location = useLocation()
@@ -18,6 +18,8 @@ export default function Layout() {
   const [latestVersionInfo, setLatestVersionInfo] = useState<VersionInfo | null>(null)
   const [authEnabled, setAuthEnabled] = useState(false)
   const [username, setUsername] = useState<string>('')
+  const [appVersion, setAppVersion] = useState<string>(CURRENT_VERSION)
+  const [backendVersionLoaded, setBackendVersionLoaded] = useState(false)
   const langMenuRef = useRef<HTMLDivElement>(null)
   const userMenuRef = useRef<HTMLDivElement>(null)
 
@@ -67,22 +69,43 @@ export default function Layout() {
     return () => document.removeEventListener('mousedown', handleClickOutside)
   }, [])
 
-  // 检查版本更新
+  // 从后端获取实际版本号
   useEffect(() => {
+    getAppVersion()
+      .then(info => {
+        if (info.version) {
+          setAppVersion(info.version)
+        }
+        setBackendVersionLoaded(true)
+      })
+      .catch(() => {
+        setBackendVersionLoaded(true)
+      })
+  }, [])
+
+  // 检查版本更新（只在后端真实版本加载完成后才比对）
+  useEffect(() => {
+    if (!backendVersionLoaded) return
+
     const checkVersion = async () => {
       const versionInfo = await fetchLatestVersion()
-      if (versionInfo && hasNewVersion(CURRENT_VERSION, versionInfo.version)) {
-        // 检查用户是否已经关闭过这个版本的更新提示
+      if (!versionInfo) return
+
+      const localClean = appVersion.replace(/^v/i, '')
+      const remoteClean = versionInfo.version.replace(/^v/i, '')
+
+      if (localClean === remoteClean) return
+
+      if (hasNewVersion(localClean, remoteClean)) {
         if (!isVersionDismissed(versionInfo.version)) {
           setLatestVersionInfo(versionInfo)
           setShowUpdateDialog(true)
         }
       }
     }
-    // 延迟2秒后检查，避免影响首次加载
-    const timer = setTimeout(checkVersion, 2000)
+    const timer = setTimeout(checkVersion, 3000)
     return () => clearTimeout(timer)
-  }, [])
+  }, [backendVersionLoaded, appVersion])
 
   const handleDismissUpdate = () => {
     if (latestVersionInfo) {
@@ -244,7 +267,7 @@ export default function Layout() {
             <div className="flex items-center space-x-4">
               <p>{t('layout.copyright')}</p>
               <span className="text-gray-400 dark:text-gray-600">•</span>
-              <p className="text-sm">{t('layout.version')} {CURRENT_VERSION}</p>
+              <p className="text-sm">{t('layout.version')} {appVersion.replace(/^v/i, '')}</p>
             </div>
             <div className="flex items-center space-x-6">
               <a href="https://github.com/browserwing/browserwing" target="_blank" rel="noopener noreferrer" className="hover:text-gray-900 dark:hover:text-gray-100 transition-colors">{t('layout.github')}</a>

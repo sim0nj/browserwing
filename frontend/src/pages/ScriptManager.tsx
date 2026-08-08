@@ -1,11 +1,13 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
+import { useNavigate } from 'react-router-dom'
 import api, { Script, ScriptAction, RecordingConfig, ScriptExecution, BrowserInstance } from '../api/client'
-import { Lightbulb, RefreshCw, Play, Trash2, Clock, FileCode, ChevronDown, ChevronUp, Edit2, X, Check, ExternalLink, GripVertical, Download, Upload, CheckSquare, Square, Copy, Tag, Folder, HelpCircle, Clipboard, Plus, Variable } from 'lucide-react'
+import { Lightbulb, RefreshCw, Play, Trash2, Clock, FileCode, ChevronDown, ChevronUp, Edit2, X, Check, ExternalLink, GripVertical, Download, Upload, CheckSquare, Square, Copy, Tag, Folder, HelpCircle, Clipboard, Plus, Variable, Compass } from 'lucide-react'
 import Toast from '../components/Toast'
 import ConfirmDialog from '../components/ConfirmDialog'
 import ScriptParamsDialog from '../components/ScriptParamsDialog'
 import { useLanguage } from '../i18n'
 import { extractScriptParameters } from '../utils/scriptParamsExtractor'
+import { copyToClipboard } from '../utils/clipboard'
 import {
   DndContext,
   closestCenter,
@@ -26,9 +28,14 @@ import { CSS } from '@dnd-kit/utilities'
 
 export default function ScriptManager() {
   const { t, language } = useLanguage()
+  const navigate = useNavigate()
 
   // 标签页状态
-  const [activeTab, setActiveTab] = useState<'scripts' | 'executions'>('scripts')
+  const [activeTab, setActiveTab] = useState<'scripts' | 'builtin' | 'executions'>('scripts')
+  const [builtinScripts, setBuiltinScripts] = useState<Script[]>([])
+  const [builtinTotal, setBuiltinTotal] = useState(0)
+  const [builtinCategory, setBuiltinCategory] = useState('all')
+  const [builtinSearch, setBuiltinSearch] = useState('')
 
   const [scripts, setScripts] = useState<Script[]>([])
   const [loading, setLoading] = useState(false)
@@ -158,10 +165,12 @@ export default function ScriptManager() {
       loadRecordingConfig()
       loadBrowserInstances()
       loadLLMConfigs()
+    } else if (activeTab === 'builtin') {
+      loadBuiltinScripts()
     } else if (activeTab === 'executions') {
       loadExecutions()
     }
-  }, [activeTab, currentPage, filterGroup, filterTag, searchQuery, successFilter, executionSearchQuery])
+  }, [activeTab, currentPage, filterGroup, filterTag, searchQuery, successFilter, executionSearchQuery, builtinCategory, builtinSearch])
 
   // 点击外部区域关闭导入下拉菜单
   useEffect(() => {
@@ -247,6 +256,7 @@ export default function ScriptManager() {
       const params: any = {
         page: currentPage,
         page_size: pageSize,
+        is_builtin: 'false',
       }
       if (filterGroup) params.group = filterGroup
       if (filterTag) params.tag = filterTag
@@ -254,7 +264,6 @@ export default function ScriptManager() {
       const response = await api.getScripts(params)
       let allScripts = response.data.scripts || []
 
-      // 前端搜索过滤
       if (searchQuery.trim()) {
         const query = searchQuery.toLowerCase()
         allScripts = allScripts.filter(script =>
@@ -265,12 +274,12 @@ export default function ScriptManager() {
       }
 
       setScripts(allScripts)
-      setTotalScripts(searchQuery.trim() ? allScripts.length : response.data.total || 0)
+      setTotalScripts(searchQuery.trim() ? allScripts.length : response.data.user_count || response.data.total || 0)
+      setBuiltinTotal(response.data.builtin_count || 0)
 
       const execresponse = await api.listScriptExecutions(params)
       setTotalExecutions(execresponse.data.total || 0)
 
-      // 收集所有分组和标签
       const groups = new Set<string>()
       const tags = new Set<string>()
 
@@ -285,6 +294,38 @@ export default function ScriptManager() {
       setAvailableTags(Array.from(tags).sort())
     } catch (err) {
       console.error('加载脚本列表失败:', err)
+    }
+  }
+
+  const loadBuiltinScripts = async () => {
+    try {
+      const params: any = {
+        page: 1,
+        page_size: 100,
+        is_builtin: 'true',
+      }
+      const response = await api.getScripts(params)
+      let scripts = response.data.scripts || []
+
+      if (builtinSearch.trim()) {
+        const q = builtinSearch.toLowerCase()
+        scripts = scripts.filter((s: Script) =>
+          s.name.toLowerCase().includes(q) ||
+          s.description?.toLowerCase().includes(q)
+        )
+      }
+
+      if (builtinCategory !== 'all') {
+        scripts = scripts.filter((s: Script) =>
+          s.tags?.some(t => t === builtinCategory) ||
+          s.name.toLowerCase().includes(builtinCategory)
+        )
+      }
+
+      setBuiltinScripts(scripts)
+      setBuiltinTotal(response.data.builtin_count || scripts.length)
+    } catch (err) {
+      console.error('加载内置脚本失败:', err)
     }
   }
 
@@ -586,7 +627,7 @@ export default function ScriptManager() {
 
   // 处理复制并显示反馈
   const handleCopyToClipboard = (text: string, itemId: string) => {
-    navigator.clipboard.writeText(text)
+    copyToClipboard(text)
     setCopiedItem(itemId)
     setTimeout(() => setCopiedItem(null), 2000)
   }
@@ -613,7 +654,7 @@ export default function ScriptManager() {
   -d '${JSON.stringify({ params: paramsExample }, null, 2)}'`
     }
 
-    navigator.clipboard.writeText(curlCommand)
+    copyToClipboard(curlCommand)
     showMessage(t('script.card.curlCopied'), 'success')
   }
 
@@ -769,6 +810,12 @@ export default function ScriptManager() {
     if (type === 'execute_js') {
       newAction.variable_name = `result_${editingActions.length}`
       newAction.js_code = 'return document.title;'
+    }
+
+    // 为 evaluate 类型设置默认值（支持 async/await，自动 JSON 解析）
+    if (type === 'evaluate') {
+      newAction.variable_name = `data_${editingActions.length}`
+      newAction.js_code = `const resp = await fetch('/api/endpoint');\nconst json = await resp.json();\nreturn JSON.stringify(json);`
     }
 
     // 为文件上传类型设置默认值
@@ -954,7 +1001,7 @@ export default function ScriptManager() {
     }
 
     const jsonStr = JSON.stringify(exportData, null, 2)
-    navigator.clipboard.writeText(jsonStr)
+    copyToClipboard(jsonStr)
       .then(() => {
         showMessage(t('script.copyAsJsonSuccess'), 'success')
       })
@@ -974,10 +1021,21 @@ export default function ScriptManager() {
 
       try {
         const text = await file.text()
-        const data = JSON.parse(text)
+        let data: any
+        try {
+          data = JSON.parse(text)
+        } catch (parseErr: any) {
+          showMessage(t('script.import.parseError', { error: parseErr.message || String(parseErr) }), 'error')
+          return
+        }
 
         if (!data.scripts || !Array.isArray(data.scripts)) {
-          showMessage(t('script.messages.invalidFormat'), 'error')
+          showMessage(t('script.messages.invalidFormat') + ' — missing "scripts" array', 'error')
+          return
+        }
+
+        if (data.scripts.length === 0) {
+          showMessage(t('script.messages.invalidFormat') + ' — "scripts" array is empty', 'error')
           return
         }
 
@@ -996,9 +1054,9 @@ export default function ScriptManager() {
           // 没有重复ID，直接导入
           await performImport(data, false)
         }
-      } catch (err) {
+      } catch (err: any) {
         console.error('解析文件失败:', err)
-        showMessage(t('script.messages.invalidFormat'), 'error')
+        showMessage(t('script.import.parseError', { error: err.message || String(err) }), 'error')
       }
     }
     input.click()
@@ -1010,11 +1068,33 @@ export default function ScriptManager() {
       return
     }
 
+    let data: any
     try {
-      const data = JSON.parse(jsonInput)
+      data = JSON.parse(jsonInput)
+    } catch (parseErr: any) {
+      setJsonInputError(t('script.import.jsonCodeInvalid') + ': ' + (parseErr.message || String(parseErr)))
+      return
+    }
 
+    try {
       if (!data.scripts || !Array.isArray(data.scripts)) {
-        setJsonInputError(t('script.messages.invalidFormat'))
+        setJsonInputError(t('script.messages.invalidFormat') + ' — missing "scripts" array')
+        return
+      }
+
+      if (data.scripts.length === 0) {
+        setJsonInputError(t('script.messages.invalidFormat') + ' — "scripts" array is empty')
+        return
+      }
+
+      // 前端预校验：检查每个脚本的必要字段
+      const validationErrors: string[] = []
+      for (let i = 0; i < data.scripts.length; i++) {
+        const err = validateScriptData(data.scripts[i], i)
+        if (err) validationErrors.push(err)
+      }
+      if (validationErrors.length > 0) {
+        setJsonInputError(validationErrors.join('\n'))
         return
       }
 
@@ -1038,10 +1118,28 @@ export default function ScriptManager() {
         // 没有重复ID，直接导入
         await performImport(data, false)
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('解析JSON代码失败:', err)
-      setJsonInputError(t('script.import.jsonCodeInvalid'))
+      setJsonInputError(t('script.import.jsonCodeInvalid') + ': ' + (err.message || String(err)))
     }
+  }
+
+  // 校验单个脚本的必要字段
+  const validateScriptData = (script: any, index: number): string | null => {
+    const name = script.name || `#${index + 1}`
+    if (!script.name) {
+      return t('script.import.missingName', { index: index + 1 })
+    }
+    if (!script.url) {
+      return t('script.import.missingUrl', { name })
+    }
+    if (script.actions === undefined || script.actions === null) {
+      return t('script.import.missingActions', { name })
+    }
+    if (!Array.isArray(script.actions)) {
+      return t('script.import.invalidActions', { name })
+    }
+    return null
   }
 
   const performImport = async (data: any, overwrite: boolean) => {
@@ -1049,11 +1147,21 @@ export default function ScriptManager() {
       setLoading(true)
       let successCount = 0
       let failCount = 0
+      const failedDetails: string[] = []
       const existingIds = new Set(scripts.map(s => s.id))
       const existingNames = new Set(scripts.map(s => s.name))
 
-      for (const script of data.scripts) {
+      for (let idx = 0; idx < data.scripts.length; idx++) {
+        const script = data.scripts[idx]
         try {
+          // 前端 schema 校验
+          const validationError = validateScriptData(script, idx)
+          if (validationError) {
+            failCount++
+            failedDetails.push(validationError)
+            continue
+          }
+
           if (overwrite && script.id && existingIds.has(script.id)) {
             // 覆盖现有脚本 - 只更新导入数据中存在的字段
             const updateData: any = {
@@ -1128,9 +1236,13 @@ export default function ScriptManager() {
             await api.createScript(createData)
             successCount++
           }
-        } catch (err) {
+        } catch (err: any) {
           console.error('导入脚本失败:', script.name, err)
           failCount++
+          const apiError = err.response?.data?.error
+            ? t(err.response.data.error)
+            : (err.message || 'Unknown error')
+          failedDetails.push(t('script.import.apiFailed', { name: script.name || `#${idx + 1}`, error: apiError }))
         }
       }
 
@@ -1138,12 +1250,16 @@ export default function ScriptManager() {
 
       if (failCount === 0) {
         showMessage(t('script.importSuccess', { count: successCount }), 'success')
+      } else if (failedDetails.length > 0) {
+        const details = failedDetails.join('; ')
+        showMessage(t('script.importPartialDetails', { success: successCount, failed: failCount, details }), 'error')
       } else {
-        showMessage(t('script.importPartial', { success: successCount, failed: failCount }), 'info')
+        showMessage(t('script.importPartial', { success: successCount, failed: failCount }), 'error')
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('导入失败:', err)
-      showMessage(t('script.messages.invalidFormat'), 'error')
+      const errorMsg = err.message || String(err)
+      showMessage(t('script.import.parseError', { error: errorMsg }), 'error')
     } finally {
       setLoading(false)
       setShowImportConfirm(false)
@@ -1423,6 +1539,7 @@ export default function ScriptManager() {
                         <div className="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wide mb-2">{t('script.action.category.advanced')}</div>
                         <div className="grid grid-cols-2 gap-1.5">
                           <button onClick={() => { handleAddAction('execute_js'); setShowFloatingAddActionMenu(false); }} className="px-3 py-2 text-xs text-left bg-gray-50 dark:bg-gray-700/50 hover:bg-gray-100 dark:hover:bg-gray-700 rounded transition-colors">{t('execute_js')}</button>
+                          <button onClick={() => { handleAddAction('evaluate'); setShowFloatingAddActionMenu(false); }} className="px-3 py-2 text-xs text-left bg-gray-50 dark:bg-gray-700/50 hover:bg-gray-100 dark:hover:bg-gray-700 rounded transition-colors">{t('evaluate')}</button>
                           <button onClick={() => { handleAddAction('upload_file'); setShowFloatingAddActionMenu(false); }} className="px-3 py-2 text-xs text-left bg-gray-50 dark:bg-gray-700/50 hover:bg-gray-100 dark:hover:bg-gray-700 rounded transition-colors">{t('upload_file')}</button>
                           <button onClick={() => { handleAddAction('keyboard'); setShowFloatingAddActionMenu(false); }} className="px-3 py-2 text-xs text-left bg-gray-50 dark:bg-gray-700/50 hover:bg-gray-100 dark:hover:bg-gray-700 rounded transition-colors">{t('keyboard')}</button>
                           <button onClick={() => { handleAddAction('screenshot'); setShowFloatingAddActionMenu(false); }} className="px-3 py-2 text-xs text-left bg-gray-50 dark:bg-gray-700/50 hover:bg-gray-100 dark:hover:bg-gray-700 rounded transition-colors">{t('screenshot')}</button>
@@ -1473,12 +1590,21 @@ export default function ScriptManager() {
             <p className="text-[15px] text-gray-600 dark:text-gray-400 mt-2">
               {activeTab === 'scripts'
                 ? `${t('script.subtitle')} (${t('script.total', { count: totalScripts })})`
+                : activeTab === 'builtin'
+                ? `${t('script.builtin.subtitle')} (${t('script.total', { count: builtinTotal })})`
                 : t('execution.subtitle')
               }
             </p>
           </div>
           {activeTab === 'scripts' && (
             <div className="flex items-center space-x-2">
+              <button
+                onClick={() => navigate('/ai-explorer')}
+                className="btn-secondary flex items-center space-x-1.5"
+              >
+                <Compass className="w-3.5 h-3.5" />
+                <span>{t('aiExplorer.title')}</span>
+              </button>
               <button
                 onClick={() => setShowRecordingConfig(true)}
                 className="btn-secondary flex items-center space-x-1.5"
@@ -1579,9 +1705,24 @@ export default function ScriptManager() {
             >
               <div className="flex items-center space-x-2">
                 <FileCode className="w-4 h-4" />
-                <span>{t('script.title')}</span>
+                <span>{t('script.tab.myScripts')}</span>
                 <span className="ml-2 py-0.5 px-2 rounded-full text-xs bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-400">
                   {totalScripts}
+                </span>
+              </div>
+            </button>
+            <button
+              onClick={() => { setActiveTab('builtin'); setCurrentPage(1); }}
+              className={`py-3 px-1 border-b-2 font-medium text-sm transition-colors ${activeTab === 'builtin'
+                ? 'border-gray-900 text-gray-900 dark:text-gray-100 dark:border-gray-100'
+                : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300 dark:hover:text-gray-300 dark:hover:border-gray-700'
+                }`}
+            >
+              <div className="flex items-center space-x-2">
+                <Compass className="w-4 h-4" />
+                <span>{t('script.tab.builtin')}</span>
+                <span className="ml-2 py-0.5 px-2 rounded-full text-xs bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-400">
+                  {builtinTotal}
                 </span>
               </div>
             </button>
@@ -1958,7 +2099,7 @@ export default function ScriptManager() {
                       const textValue = typeof value === 'object'
                         ? JSON.stringify(value, null, 2)
                         : String(value)
-                      navigator.clipboard.writeText(textValue)
+                      copyToClipboard(textValue)
                       showMessage(t('script.extractedData.copied'), 'success')
                     }}
                     className="ml-3 p-2 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-900/30 rounded transition-colors"
@@ -2134,10 +2275,15 @@ export default function ScriptManager() {
                                   </span>
                                 )}
                               </div>
-                              {script.tags && script.tags.length > 0 && (
-                                <div className="flex items-center space-x-2 mt-2">
+                              {(script.requires_login || (script.tags && script.tags.length > 0)) && (
+                                <div className="flex items-center flex-wrap gap-1.5 mt-2">
                                   <Tag className="w-3 h-3 text-gray-400 dark:text-gray-500" />
-                                  {script.tags.map((tag) => (
+                                  {script.requires_login && (
+                                    <span className="px-2 py-0.5 bg-amber-50 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300 text-xs rounded border border-amber-200 dark:border-amber-700 font-medium">
+                                      🔐 {t('script.card.requiresLogin')}
+                                    </span>
+                                  )}
+                                  {script.tags && script.tags.filter(tag => tag !== '需要登录').map((tag) => (
                                     <span
                                       key={tag}
                                       className="px-2 py-0.5 bg-gray-50 text-gray-700 dark:bg-gray-700 dark:text-gray-300 text-xs rounded border border-gray-200 dark:border-gray-600"
@@ -2513,6 +2659,15 @@ export default function ScriptManager() {
                                               </button>
                                               <button
                                                 onClick={() => {
+                                                  handleAddAction('evaluate')
+                                                  setShowAddActionMenu(false)
+                                                }}
+                                                className="px-3 py-2 text-xs text-left bg-gray-50 dark:bg-gray-700/50 hover:bg-gray-100 dark:hover:bg-gray-700 rounded transition-colors"
+                                              >
+                                                {t('evaluate')}
+                                              </button>
+                                              <button
+                                                onClick={() => {
                                                   handleAddAction('upload_file')
                                                   setShowAddActionMenu(false)
                                                 }}
@@ -2681,6 +2836,89 @@ export default function ScriptManager() {
             </div>
           )}
         </>
+      )}
+
+      {/* Built-in Scripts List */}
+      {activeTab === 'builtin' && (
+        <div className="space-y-4">
+          {/* Category filter + search */}
+          <div className="flex items-center justify-between bg-gray-50 dark:bg-gray-900 rounded-lg p-4 border border-gray-200 dark:border-gray-700">
+            <div className="flex items-center space-x-2 flex-wrap gap-y-2">
+              {['all', 'tech', 'social', 'news', 'finance', 'entertainment', 'shopping', 'jobs', 'reading', 'search', 'other'].map(cat => (
+                <button
+                  key={cat}
+                  onClick={() => setBuiltinCategory(cat)}
+                  className={`px-3 py-1 rounded-full text-xs font-medium transition-colors ${
+                    builtinCategory === cat
+                      ? 'bg-gray-900 text-white dark:bg-gray-100 dark:text-gray-900'
+                      : 'bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-gray-700 border border-gray-200 dark:border-gray-600'
+                  }`}
+                >
+                  {t(`script.builtin.category.${cat}`)}
+                </button>
+              ))}
+            </div>
+            <input
+              type="text"
+              placeholder="Search..."
+              value={builtinSearch}
+              onChange={(e) => setBuiltinSearch(e.target.value)}
+              className="ml-4 w-48 px-3 py-1.5 text-sm rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 focus:ring-2 focus:ring-gray-400 focus:border-transparent"
+            />
+          </div>
+
+          {/* Script grid */}
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {builtinScripts.map(script => (
+              <div
+                key={script.id}
+                className="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 p-4 hover:border-gray-400 dark:hover:border-gray-500 transition-colors"
+              >
+                <div className="flex items-start justify-between mb-2">
+                  <h3 className="font-medium text-gray-900 dark:text-gray-100 text-sm">{script.name}</h3>
+                  {script.requires_login && (
+                    <span className="flex-shrink-0 ml-2 px-1.5 py-0.5 text-[10px] font-medium bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400 rounded">
+                      {t('script.card.requiresLogin')}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-gray-500 dark:text-gray-400 mb-3 line-clamp-2">{script.description}</p>
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center space-x-1 flex-wrap gap-y-1">
+                    {script.tags?.filter(t => t !== 'builtin' && t !== '需要登录').slice(0, 3).map(tag => (
+                      <span key={tag} className="px-1.5 py-0.5 text-[10px] bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-400 rounded">{tag}</span>
+                    ))}
+                  </div>
+                  <button
+                    onClick={() => {
+                      const params = extractScriptParameters(script)
+                      if (params.length > 0) {
+                        setParamsDialogScript(script)
+                        setScriptParameters(params)
+                        setShowParamsDialog(true)
+                      } else {
+                        setInstanceSelectorScript(script)
+                        setInstanceSelectorParams(undefined)
+                        setShowInstanceSelector(true)
+                      }
+                    }}
+                    className="flex items-center space-x-1 px-2.5 py-1 text-xs font-medium rounded-md bg-gray-900 text-white hover:bg-gray-700 dark:bg-gray-100 dark:text-gray-900 dark:hover:bg-gray-300 transition-colors"
+                  >
+                    <Play className="w-3 h-3" />
+                    <span>Run</span>
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {builtinScripts.length === 0 && (
+            <div className="text-center py-12 text-gray-500 dark:text-gray-400">
+              <Compass className="w-16 h-16 mx-auto mb-4 opacity-30" />
+              <p className="text-lg font-medium">{t('script.noScripts')}</p>
+            </div>
+          )}
+        </div>
       )}
 
       {/* Execution History List */}
@@ -3764,6 +4002,7 @@ function SortableActionItem({ id, action, index, onUpdate, onDelete, onDuplicate
             {action.type !== 'sleep' &&
               action.type !== 'wait' &&
               action.type !== 'execute_js' &&
+              action.type !== 'evaluate' &&
               action.type !== 'upload_file' &&
               action.type !== 'scroll' &&
               action.type !== 'keyboard' &&
@@ -3981,7 +4220,7 @@ function SortableActionItem({ id, action, index, onUpdate, onDelete, onDuplicate
                 )}
               </>
             )}
-            {action.type === 'execute_js' && (
+            {(action.type === 'execute_js' || action.type === 'evaluate') && (
               <>
                 <div>
                   <label className="text-sm font-medium text-gray-700 dark:text-gray-300 mb-1 block">{t('script.action.jsCode')}</label>
@@ -4545,7 +4784,7 @@ function ActionItemView({ action, index, llmConfigs }: ActionItemViewProps) {
             )}
           </>
         )}
-        {action.type === 'execute_js' && (
+        {(action.type === 'execute_js' || action.type === 'evaluate') && (
           <>
             {action.js_code && (
               <div className="text-sm text-gray-600 dark:text-gray-400">

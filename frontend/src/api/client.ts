@@ -141,6 +141,7 @@ export interface BrowserConfig {
   user_agent: string
   use_stealth: boolean | null  // null表示使用默认值
   headless: boolean | null     // null表示使用默认值(false)
+  no_sandbox: boolean | null   // null表示使用默认值(Linux默认true)
   launch_args: string[]
   is_default: boolean
   created_at: string
@@ -163,6 +164,7 @@ export interface BrowserInstance {
   user_agent?: string
   use_stealth?: boolean | null
   headless?: boolean | null
+  no_sandbox?: boolean | null
   launch_args?: string[]
   proxy?: string
   created_at: string
@@ -317,6 +319,7 @@ export interface Script {
   duration: number
   can_publish?: boolean
   can_fetch?: boolean
+  requires_login?: boolean
   is_mcp_command?: boolean
   mcp_command_name?: string
   mcp_command_description?: string
@@ -656,8 +659,8 @@ export const api = {
     client.post<{ success: boolean }>('/browser/record/clear-state'),
 
   // 脚本相关
-  getScripts: (params?: { page?: number; page_size?: number; group?: string; tag?: string }) =>
-    client.get<{ scripts: Script[]; total: number; page: number; page_size: number }>('/scripts', { params }),
+  getScripts: (params?: { page?: number; page_size?: number; group?: string; tag?: string; is_builtin?: string }) =>
+    client.get<{ scripts: Script[]; total: number; page: number; page_size: number; builtin_count: number; user_count: number }>('/scripts', { params }),
 
   getScript: (id: string) =>
     client.get<Script>(`/scripts/${id}`),
@@ -981,6 +984,7 @@ export interface ScheduledTask {
   agent_llm_id?: string
   agent_llm_name?: string
   agent_session_id?: string
+  result_dir?: string
   last_execution_time?: string
   next_execution_time?: string
   last_execution_status?: 'success' | 'failed'
@@ -1042,6 +1046,11 @@ export const toggleScheduledTask = async (id: string): Promise<ScheduledTask> =>
   return response.data.task
 }
 
+export const runScheduledTaskNow = async (id: string): Promise<{ message: string; execution: TaskExecution }> => {
+  const response = await client.post(`/scheduled-tasks/${id}/run`)
+  return response.data
+}
+
 // 任务执行记录 API
 export const listTaskExecutions = async (
   page = 1,
@@ -1069,6 +1078,14 @@ export const batchDeleteTaskExecutions = async (ids: string[]): Promise<void> =>
   await client.post('/task-executions/batch/delete', { ids })
 }
 
+export interface AppVersionInfo {
+  version: string
+  build_time: string
+  go_version: string
+}
 
-
+export const getAppVersion = async (): Promise<AppVersionInfo> => {
+  const response = await client.get('/version')
+  return response.data
+}
 

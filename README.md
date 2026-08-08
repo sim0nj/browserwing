@@ -9,6 +9,9 @@
   <img alt="Vite" src="https://img.shields.io/badge/Vite-5-646CFF?logo=vite&logoColor=white" />
   <img alt="pnpm" src="https://img.shields.io/badge/pnpm-9-F69220?logo=pnpm&logoColor=white" />
   <img alt="MCP" src="https://img.shields.io/badge/MCP-Model%20Context%20Protocol-7B61FF" />
+  <img alt="npm" src="https://img.shields.io/npm/v/browserwing?color=CB3837&logo=npm" />
+  <img alt="License" src="https://img.shields.io/github/license/browserwing/browserwing" />
+  <img alt="Scripts" src="https://img.shields.io/badge/Built--in%20Scripts-78-brightgreen" />
 </p>
 
 <p align="center">
@@ -17,9 +20,34 @@
 
 <p align="center"><a href="https://browserwing.com">browserwing.com</a></p>
 
+> **Turn any website into structured data with one command.** Browser automation platform with 78 built-in scripts, CLI for AI agents, MCP & Skills protocol support, and a visual recorder.
 
 https://github.com/user-attachments/assets/e5377892-4b88-433a-8620-43b38a2fb28f
 
+```bash
+# Install and try it in 30 seconds
+npm install -g browserwing && browserwing --port 8080
+
+# Get data from any supported site
+browserwing run github-trending
+browserwing run bilibili-hot
+browserwing run hackernews-top | jq '.[0:5]'
+```
+
+## ❤️ Sponsor
+
+> Want to appear here? Contact: chg80333@gmail.com | WeChat: mongorz
+
+<details open>
+<summary>Sponsors</summary>
+
+[![Swiftproxy](assets/sponsors/swiftproxy-en.png)](https://www.swiftproxy.net/?ref=browserwing)
+
+[Swiftproxy](https://www.swiftproxy.net/?ref=browserwing) provides 90M+ clean residential and static residential proxies for AI agents, browser automation, web scraping, and multi-account workflows. With global IP coverage and stable sessions, Swiftproxy helps developers build reliable automation environments and reduce IP-related restrictions. Dynamic proxy traffic never expires until used, with free testing available. BrowserWing users can get **10% off with code `PROXY90`**.
+
+---
+
+</details>
 
 ## Highlights
 
@@ -48,6 +76,16 @@ You can now combine any scripts into a SKILL.md.
 <img width="600" alt="BrowserWing Skill" src="https://raw.githubusercontent.com/browserwing/browserwing/main/docs/assets/screenshot_skill.png">
 
 ## Quick Start
+
+### Let Your AI Agent Install It For You
+
+Simply send the following message to your AI agent (OpenClaw, Cursor, Claude Code, etc.):
+
+> **"Help me install BrowserWing following https://raw.githubusercontent.com/browserwing/browserwing/main/INSTALL.md"**
+
+The agent will read the guide and handle the installation, configuration, Chrome setup, and Skill integration automatically.
+
+---
 
 ### Option A — Install via Package Manager (recommended)
 
@@ -167,7 +205,38 @@ Download and import the Skills file into any AI tool that supports the Skills pr
 "Navigate to example.com, search for 'AI tools', and extract the top 5 results"
 ```
 
-### 3. Direct AI Agent Interface
+### 3. CLI Mode (Agent-Friendly)
+
+BrowserWing includes a CLI designed for AI agents and shell pipelines. Run scripts and get structured data directly from the terminal — no browser window needed (headless by default).
+
+```bash
+# List all available scripts
+browserwing ls --format=json
+
+# Run a script and get JSON output
+browserwing run bilibili-hot
+browserwing run github-trending
+browserwing run hackernews-top
+
+# Pass parameters to scripts
+browserwing run jd-search --keyword="机械键盘"
+
+# Pipe to other tools
+browserwing run sinafinance-rank --format=csv > stocks.csv
+browserwing run hackernews-top | jq '.[0:5]'
+
+# Show browser window for debugging
+browserwing run zhihu-hot --no-headless
+```
+
+**78 built-in scripts** across 10 categories (Bilibili, GitHub, Reddit, Hacker News, YouTube, Steam, BBC, Bloomberg, Reuters, Google Scholar, Binance, Amazon, Weibo, Zhihu, CNKI, Yahoo Finance, etc.) — ready to use out of the box.
+
+**AI Agent Workflow:**
+1. `browserwing ls --format=json` — discover available scripts and their parameters
+2. `browserwing run <name> --key=value` — execute and get structured JSON data
+3. Parse the output for further processing
+
+### 4. Direct AI Agent Interface
 
 Use BrowserWing's built-in AI Agent for immediate browser automation:
 
@@ -238,6 +307,54 @@ curl -X POST 'http://localhost:8080/api/v1/scripts/export/skill' \
 - Use semantic extraction for data parsing
 - Build agent-driven automation workflows
 
+### Using CloakBrowser for Advanced Stealth
+
+BrowserWing supports [CloakBrowser](https://github.com/CloakHQ/CloakBrowser) — a stealth Chromium binary with source-level fingerprint patches that passes all major bot detection tests.
+
+**Why CloakBrowser?**
+- 49-57 C++ source-level patches (canvas, WebGL, audio, fonts, GPU, WebRTC, etc.)
+- Passes Cloudflare Turnstile, FingerprintJS, BrowserScan, reCAPTCHA v3
+- Works as a drop-in replacement for standard Chromium
+
+**Setup:**
+
+1. Install CloakBrowser:
+```bash
+pip install cloakbrowser
+python -c "from cloakbrowser import ensure_binary; ensure_binary()"
+```
+
+2. Launch CloakBrowser's `cloakserve` CDP server:
+```bash
+python /path/to/cloakbrowser/bin/cloakserve --port=9222 --headless=false
+```
+
+3. Configure BrowserWing to use CloakBrowser's CDP endpoint. Add to your `config.toml`:
+```toml
+[browser]
+ControlURL = "http://localhost:9222"
+```
+
+Or set the `BROWSER_CONTROL_URL` environment variable:
+```bash
+export BROWSER_CONTROL_URL="http://localhost:9222"
+browserwing --port 8080
+```
+
+4. **Important:** CloakBrowser handles fingerprint spoofing at the binary level, so BrowserWing's JS-level stealth mode will conflict with CloakBrowser's C++ patches. When using CloakBrowser, set `use_stealth = false` in your browser config or the `USE_STEALTH` environment variable to disable BrowserWing's JS stealth injection.
+
+**How it works:**
+- `cloakserve` is a CDP multiplexer that spawns one Chrome process per fingerprint seed
+- Each Chrome process has compiled-in fingerprint patches (no JS injection needed)
+- BrowserWing connects to `cloakserve` via HTTP, resolves the WebSocket URL automatically, and controls the browser via standard CDP
+- Cookie persistence and session management work the same as with regular Chrome
+
+**Key benefits:**
+- Stronger bot detection evasion than JS-level stealth injection
+- Consistent fingerprints across sessions (seed-based)
+- Native SOCKS5 proxy and geoip-based timezone/locale detection built-in
+- Works with Playwright, Puppeteer, LangChain, browser-use, and BrowserWing
+
 ### HTTP API Reference
 
 BrowserWing exposes 26+ RESTful endpoints for programmatic browser control:
@@ -264,6 +381,25 @@ BrowserWing exposes 26+ RESTful endpoints for programmatic browser control:
 - Wait conditions and element visibility
 
 **Complete Documentation**: See `docs/EXECUTOR_HTTP_API.md` for detailed endpoint specifications
+
+### CLI Exit Codes
+
+For AI agent integration, the CLI uses structured exit codes:
+
+| Code | Meaning |
+|------|---------|
+| 0 | Success |
+| 1 | General error |
+| 2 | Server connection error |
+| 3 | Script not found |
+| 4 | Script execution failed |
+| 64 | Bad arguments |
+
+Set `BROWSERWING_JSON_ERRORS=1` for machine-readable JSON error output on stderr.
+
+## Star History
+
+[![Star History Chart](https://api.star-history.com/svg?repos=browserwing/browserwing&type=Date)](https://star-history.com/#browserwing/browserwing&Date)
 
 ## Contributing
 

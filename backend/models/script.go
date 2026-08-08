@@ -20,7 +20,7 @@ type ScriptAction struct {
 	// =========================
 	// 原有字段（保持不变）
 	// =========================
-	Type      string            `json:"type"`      // click, input, select, navigate, wait, sleep, extract_text, extract_attribute, extract_html, execute_js, upload_file, scroll, keyboard, open_tab, switch_tab, switch_active_tab, ai_control
+	Type      string            `json:"type"`      // click, input, select, navigate, wait, sleep, extract_text, extract_attribute, extract_html, execute_js, evaluate, upload_file, scroll, keyboard, open_tab, switch_tab, switch_active_tab, ai_control
 	Timestamp int64             `json:"timestamp"` // 时间戳（毫秒）
 	Selector  string            `json:"selector"`  // CSS选择器
 	XPath     string            `json:"xpath"`     // XPath选择器（更可靠）
@@ -173,8 +173,9 @@ type Script struct {
 	Tags        []string       `json:"tags"`        // 标签
 	Group       string         `json:"group"`       // 分组
 	Duration    int64          `json:"duration"`    // 录制时长（毫秒）
-	CanPublish  bool           `json:"can_publish"` // 是否可作为发布器使用
-	CanFetch    bool           `json:"can_fetch"`   // 是否可作为抓取器使用
+	CanPublish    bool           `json:"can_publish"`    // 是否可作为发布器使用
+	CanFetch      bool           `json:"can_fetch"`      // 是否可作为抓取器使用
+	RequiresLogin bool           `json:"requires_login"` // 是否需要登录才能正常运行
 
 	// 下载文件信息
 	DownloadedFiles []DownloadedFile `json:"downloaded_files,omitempty"` // 录制过程中下载的文件列表
@@ -233,6 +234,7 @@ func (s *Script) Copy() *Script {
 		Duration:              s.Duration,
 		CanPublish:            s.CanPublish,
 		CanFetch:              s.CanFetch,
+		RequiresLogin:        s.RequiresLogin,
 		DownloadedFiles:       downloadedFiles,
 		IsMCPCommand:          s.IsMCPCommand,
 		MCPCommandName:        s.MCPCommandName,

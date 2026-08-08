@@ -276,6 +276,40 @@ func (p *Player) updateAIControlStatus(ctx context.Context, page *rod.Page, curr
 	}
 }
 
+// disableIndicatorInteraction 在执行操作前临时禁用指示器面板的鼠标事件，避免遮挡目标元素
+func (p *Player) disableIndicatorInteraction(ctx context.Context, page *rod.Page) {
+	if page == nil {
+		return
+	}
+	_, err := page.Eval(`() => {
+		const panel = document.getElementById('browserwing-ai-panel');
+		if (panel) {
+			panel.style.pointerEvents = 'none';
+		}
+		return true;
+	}`)
+	if err != nil {
+		logger.Warn(ctx, "Failed to disable indicator interaction: %v", err)
+	}
+}
+
+// enableIndicatorInteraction 在操作执行完成后恢复指示器面板的鼠标事件
+func (p *Player) enableIndicatorInteraction(ctx context.Context, page *rod.Page) {
+	if page == nil {
+		return
+	}
+	_, err := page.Eval(`() => {
+		const panel = document.getElementById('browserwing-ai-panel');
+		if (panel) {
+			panel.style.pointerEvents = 'auto';
+		}
+		return true;
+	}`)
+	if err != nil {
+		logger.Warn(ctx, "Failed to enable indicator interaction: %v", err)
+	}
+}
+
 // markStepCompleted 标记步骤为已完成
 func (p *Player) markStepCompleted(ctx context.Context, page *rod.Page, stepIndex int, success bool) {
 	if page == nil {
@@ -362,6 +396,7 @@ func getI18nText(key, lang string) string {
 			"action.switch_tab":        "切换标签页",
 			"action.switch_active_tab": "切换到活跃标签页",
 			"action.capture_xhr":       "捕获XHR请求",
+			"action.evaluate":          "求值取数",
 			"action.ai_control":        "AI控制",
 		},
 		"zh-TW": {
@@ -392,6 +427,7 @@ func getI18nText(key, lang string) string {
 			"action.switch_tab":        "切換標籤頁",
 			"action.switch_active_tab": "切換到活躍標籤頁",
 			"action.capture_xhr":       "捕獲XHR請求",
+			"action.evaluate":          "求值取數",
 			"action.ai_control":        "AI控制",
 		},
 		"en": {
@@ -422,6 +458,7 @@ func getI18nText(key, lang string) string {
 			"action.switch_tab":        "Switch Tab",
 			"action.switch_active_tab": "Switch to Active Tab",
 			"action.capture_xhr":       "Capture XHR Request",
+			"action.evaluate":          "Evaluate",
 			"action.ai_control":        "AI Control",
 		},
 	}
@@ -992,6 +1029,11 @@ func (p *Player) PlayScript(ctx context.Context, page *rod.Page, script *models.
 		p.currentStepIndex = i
 		logger.Info(ctx, "[%d/%d] Execute action: %s", i+1, len(script.Actions), action.Type)
 
+		// 运行时变量替换：将前面步骤提取的数据替换到当前 action 的字段中
+		if len(variables) > 0 {
+			action = p.substituteActionVariables(action, variables)
+		}
+
 		// 更新 AI 控制状态显示（标记为执行中）
 		p.updateAIControlStatus(ctx, page, i+1, len(script.Actions), action.Type)
 
@@ -1011,14 +1053,21 @@ func (p *Player) PlayScript(ctx context.Context, page *rod.Page, script *models.
 				action.Condition.Variable, action.Condition.Operator, action.Condition.Value)
 		}
 
+		// 执行操作前临时禁用指示器面板的鼠标事件，避免遮挡目标元素导致点击失败
+		p.disableIndicatorInteraction(ctx, page)
+
 		if err := p.executeAction(ctx, page, action); err != nil {
 			logger.Warn(ctx, "Action execution failed (continuing with subsequent steps): %v", err)
 			p.failCount++
+			// 恢复指示器交互
+			p.enableIndicatorInteraction(ctx, page)
 			// 标记步骤为失败
 			p.markStepCompleted(ctx, page, i+1, false)
 			// 不要中断，继续执行下一步
 		} else {
 			p.successCount++
+			// 恢复指示器交互
+			p.enableIndicatorInteraction(ctx, page)
 			// 标记步骤为成功
 			p.markStepCompleted(ctx, page, i+1, true)
 
@@ -1041,6 +1090,37 @@ func (p *Player) PlayScript(ctx context.Context, page *rod.Page, script *models.
 	}
 
 	return nil
+}
+
+// substituteActionVariables 替换 action 字段中的 ${variable} 占位符
+// 使用运行时 variables map（包含前面步骤提取的数据）进行替换
+func (p *Player) substituteActionVariables(action models.ScriptAction, variables map[string]string) models.ScriptAction {
+	replace := func(s string) string {
+		if s == "" {
+			return s
+		}
+		for k, v := range variables {
+			s = strings.ReplaceAll(s, fmt.Sprintf("${%s}", k), v)
+		}
+		return s
+	}
+
+	action.Value = replace(action.Value)
+	action.URL = replace(action.URL)
+	action.Selector = replace(action.Selector)
+	action.XPath = replace(action.XPath)
+	action.JSCode = replace(action.JSCode)
+	action.AIControlPrompt = replace(action.AIControlPrompt)
+
+	if len(action.FilePaths) > 0 {
+		newPaths := make([]string, len(action.FilePaths))
+		for i, path := range action.FilePaths {
+			newPaths[i] = replace(path)
+		}
+		action.FilePaths = newPaths
+	}
+
+	return action
 }
 
 // evaluateCondition 评估操作执行条件
@@ -1204,6 +1284,8 @@ func (p *Player) executeAction(ctx context.Context, page *rod.Page, action model
 		return p.executeCaptureXHR(ctx, activePage, action)
 	case "ai_control":
 		return p.executeAIControl(ctx, activePage, action)
+	case "evaluate":
+		return p.executeEvaluate(ctx, activePage, action)
 	default:
 		logger.Warn(ctx, "Unknown action type: %s", action.Type)
 		return nil
@@ -1972,6 +2054,109 @@ func (p *Player) executeJS(ctx context.Context, page *rod.Page, action models.Sc
 	return nil
 }
 
+// executeEvaluate 在页面上下文中执行 JS 并将结果存为变量（支持 async/await）。
+// 与 execute_js 的区别：evaluate 总是捕获返回值，自动解析 JSON，
+// 专为"从页面提取结构化数据"或"调用内部 API"设计。
+func (p *Player) executeEvaluate(ctx context.Context, page *rod.Page, action models.ScriptAction) error {
+	if action.JSCode == "" {
+		return fmt.Errorf("evaluate: js_code is required")
+	}
+
+	jsCode := strings.TrimSpace(action.JSCode)
+	logger.Info(ctx, "Evaluate JS (%d chars)", len(jsCode))
+
+	// 判断是否包含 await，决定是否包装为 async
+	isAsync := strings.Contains(jsCode, "await ")
+
+	var wrapper string
+	if isAsync {
+		wrapper = fmt.Sprintf(`async () => { %s }`, ensureReturn(jsCode))
+	} else {
+		wrapper = fmt.Sprintf(`() => { %s }`, ensureReturn(jsCode))
+	}
+
+	var result *proto.RuntimeRemoteObject
+	var err error
+
+	if isAsync {
+		result, err = page.Eval(wrapper)
+		if err != nil {
+			return fmt.Errorf("evaluate async JS failed: %w", err)
+		}
+	} else {
+		result, err = page.Eval(wrapper)
+		if err != nil {
+			return fmt.Errorf("evaluate JS failed: %w", err)
+		}
+	}
+
+	varName := action.VariableName
+	if varName == "" {
+		varName = fmt.Sprintf("eval_%d", len(p.extractedData))
+	}
+
+	raw := result.Value
+	p.extractedData[varName] = raw
+
+	// 如果返回的是 string，尝试解析为 JSON（方便后续 --format 使用）
+	if str, ok := raw.Val().(string); ok {
+		var parsed interface{}
+		if json.Unmarshal([]byte(str), &parsed) == nil {
+			p.extractedData[varName] = parsed
+		}
+	}
+
+	logger.Info(ctx, "✓ Evaluate complete: %s", varName)
+	return nil
+}
+
+// ensureReturn wraps code so the last expression is returned.
+// Only detects top-level return statements (depth 0), ignoring returns
+// inside nested functions/closures like (async function(){ return x; })().
+func ensureReturn(code string) string {
+	trimmed := strings.TrimSpace(code)
+	lines := strings.Split(trimmed, "\n")
+	first := strings.TrimSpace(lines[0])
+	last := strings.TrimSpace(lines[len(lines)-1])
+
+	if strings.HasPrefix(last, "return ") || strings.HasPrefix(first, "return ") {
+		return code
+	}
+
+	// IIFE pattern: (async function(){...})() or (function(){...})()
+	// Prepend return to the first line so the Promise/value is returned
+	if (strings.HasPrefix(first, "(async function") || strings.HasPrefix(first, "(function")) &&
+		(strings.HasSuffix(last, ")()") || strings.HasSuffix(last, ")();")) {
+		lines[0] = "return " + strings.TrimSpace(lines[0])
+		return strings.Join(lines, "\n")
+	}
+
+	// Arrow IIFE: (async () => {...})()
+	if strings.HasPrefix(first, "(async ") && strings.Contains(first, "=>") &&
+		(strings.HasSuffix(last, ")()") || strings.HasSuffix(last, ")();")) {
+		lines[0] = "return " + strings.TrimSpace(lines[0])
+		return strings.Join(lines, "\n")
+	}
+
+	depth := 0
+	for _, line := range lines {
+		t := strings.TrimSpace(line)
+		if depth == 0 && (strings.HasPrefix(t, "return ") || t == "return") {
+			return code
+		}
+		depth += strings.Count(t, "{") - strings.Count(t, "}")
+		if depth < 0 {
+			depth = 0
+		}
+	}
+
+	if strings.HasSuffix(last, ";") {
+		last = strings.TrimSuffix(last, ";")
+	}
+	lines[len(lines)-1] = "return " + last + ";"
+	return strings.Join(lines, "\n")
+}
+
 // executeScroll 执行滚动操作
 func (p *Player) executeScroll(ctx context.Context, page *rod.Page, action models.ScriptAction) error {
 	scrollX := action.ScrollX
@@ -2077,9 +2262,21 @@ func (p *Player) executeUploadFile(ctx context.Context, page *rod.Page, action m
 		return fmt.Errorf("missing selector information")
 	}
 
-	// 检查是否有文件路径
+	// Expand comma-separated paths into individual entries
+	expandedPaths := make([]string, 0, len(action.FilePaths))
+	for _, p := range action.FilePaths {
+		for _, seg := range strings.Split(p, ",") {
+			seg = strings.TrimSpace(seg)
+			if seg != "" {
+				expandedPaths = append(expandedPaths, seg)
+			}
+		}
+	}
+	action.FilePaths = expandedPaths
+
 	if len(action.FilePaths) == 0 {
-		return fmt.Errorf("no file paths specified for upload")
+		logger.Info(ctx, "No file paths provided, skipping upload")
+		return nil
 	}
 
 	logger.Info(ctx, "Preparing to upload %d files: %v", len(action.FilePaths), action.FilePaths)
@@ -2952,7 +3149,121 @@ func (p *Player) injectXHRInterceptorForScript(ctx context.Context, page *rod.Pa
 		return fmt.Errorf("failed to marshal capture targets: %w", err)
 	}
 
-	// 注入拦截器脚本
+	// 使用 EvalOnNewDocument 使拦截器在页面导航后自动重新注入
+	// 这对 headless 模式和 SPA 导航至关重要
+	interceptorScript := fmt.Sprintf(`(function() {
+		var captureTargetsJSON = %s;
+		if (window.__xhrCaptureInstalled__) {
+			return;
+		}`, string(targetsJSON)) + `
+		window.__xhrCaptureInstalled__ = true;
+		window.__capturedXHRData__ = window.__capturedXHRData__ || {};
+		
+		var captureTargets = JSON.parse(captureTargetsJSON);
+		var targetKeys = new Set();
+		captureTargets.forEach(function(target) {
+			var key = target.method + '|' + target.url;
+			targetKeys.add(key);
+		});
+		
+		var extractDomainAndPath = function(url) {
+			try {
+				var fullUrl = url;
+				if (url.indexOf('//') === 0) {
+					fullUrl = window.location.protocol + url;
+				} else if (url.indexOf('http') !== 0 && url.indexOf('//') !== 0) {
+					if (url.startsWith('/')) {
+						fullUrl = window.location.origin + url;
+					} else {
+						fullUrl = window.location.origin + '/' + url;
+					}
+				}
+				var urlObj = new URL(fullUrl);
+				return urlObj.origin + urlObj.pathname;
+			} catch (e) {
+				return url.split('?')[0].split('#')[0];
+			}
+		};
+		
+		var originalXHROpen = XMLHttpRequest.prototype.open;
+		var originalXHRSend = XMLHttpRequest.prototype.send;
+		
+		XMLHttpRequest.prototype.open = function(method, url) {
+			this.__xhrInfo__ = { method: method, url: url, domainAndPath: extractDomainAndPath(url) };
+			return originalXHROpen.apply(this, arguments);
+		};
+		
+		XMLHttpRequest.prototype.send = function(body) {
+			var xhr = this;
+			var xhrInfo = xhr.__xhrInfo__;
+			if (xhrInfo) {
+				xhr.addEventListener('readystatechange', function() {
+					if (xhr.readyState === 4) {
+						var key = xhrInfo.method + '|' + xhrInfo.domainAndPath;
+						if (!targetKeys.has(key)) return;
+						var response = null;
+						try {
+							if (xhr.responseType === '' || xhr.responseType === 'text') {
+								response = xhr.responseText;
+							} else if (xhr.responseType === 'json') {
+								response = xhr.response;
+							} else {
+								response = '[Binary Data]';
+							}
+						} catch (e) { response = '[Error reading response]'; }
+						window.__capturedXHRData__[key] = {
+							method: xhrInfo.method, url: xhrInfo.domainAndPath,
+							status: xhr.status, statusText: xhr.statusText,
+							response: response, timestamp: Date.now()
+						};
+						console.log('[BrowserWing Player] Captured XHR:', key, 'Status:', xhr.status);
+					}
+				});
+			}
+			return originalXHRSend.apply(this, arguments);
+		};
+		
+		var originalFetch = window.fetch;
+		window.fetch = function(input, init) {
+			var url = typeof input === 'string' ? input : input.url;
+			var method = (init && init.method) || 'GET';
+			var domainAndPath = extractDomainAndPath(url);
+			var key = method.toUpperCase() + '|' + domainAndPath;
+			if (!targetKeys.has(key)) return originalFetch.apply(this, arguments);
+			return originalFetch.apply(this, arguments).then(function(response) {
+				var clonedResponse = response.clone();
+				var contentType = response.headers.get('content-type') || '';
+				if (contentType.indexOf('application/json') !== -1) {
+					clonedResponse.json().then(function(data) {
+						window.__capturedXHRData__[key] = {
+							method: method.toUpperCase(), url: domainAndPath,
+							status: response.status, statusText: response.statusText,
+							response: data, timestamp: Date.now()
+						};
+					}).catch(function(e) {});
+				} else if (contentType.indexOf('text/') !== -1) {
+					clonedResponse.text().then(function(text) {
+						window.__capturedXHRData__[key] = {
+							method: method.toUpperCase(), url: domainAndPath,
+							status: response.status, statusText: response.statusText,
+							response: text, timestamp: Date.now()
+						};
+					}).catch(function(e) {});
+				}
+				return response;
+			});
+		};
+		
+		console.log('[BrowserWing Player] XHR capture installed, monitoring', targetKeys.size, 'targets');
+	})();`
+
+	// 注入 EvalOnNewDocument — 确保导航后拦截器自动生效
+	_, err = page.EvalOnNewDocument(interceptorScript)
+	if err != nil {
+		logger.Warn(ctx, "Failed to set EvalOnNewDocument for XHR interceptor: %v", err)
+	}
+
+	// 同时立即注入到当前页面（因为 EvalOnNewDocument 只对后续文档生效）
 	_, err = page.Eval(`(captureTargetsJSON) => {
 		if (window.__xhrCaptureInstalled__) {
 			console.log('[BrowserWing Player] XHR interceptor already installed');

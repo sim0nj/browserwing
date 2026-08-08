@@ -1,6 +1,7 @@
 package browser
 
 import (
+	"bufio"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -9,9 +10,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -179,6 +182,44 @@ func (m *Manager) SetAgentManager(agentManager AgentManagerInterface) {
 	m.agentManager = agentManager
 }
 
+// GetConfig returns the manager's Config reference (read-only, for path inspection).
+func (m *Manager) GetConfig() *config.Config {
+	return m.config
+}
+
+// AdoptBrowser registers an externally-connected rod.Browser into the instance
+// system so that subsequent calls to getInstanceBrowser / IsRunning work correctly.
+// This is used to "adopt" an orphaned Chrome that was reconnected via DevToolsActivePort.
+func (m *Manager) AdoptBrowser(ctx context.Context, instanceID string, browser *rod.Browser) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if instanceID == "" {
+		instanceID = "default"
+	}
+
+	// Load instance metadata from DB (best-effort)
+	instance, _ := m.db.GetBrowserInstance(instanceID)
+
+	rt := &BrowserInstanceRuntime{
+		instance:  instance,
+		browser:   browser,
+		startTime: time.Now(),
+	}
+
+	m.instances[instanceID] = rt
+
+	// Update backward-compat legacy fields
+	if m.currentInstanceID == "" || m.currentInstanceID == instanceID {
+		m.currentInstanceID = instanceID
+		m.browser = browser
+		m.isRunning = true
+		m.startTime = rt.startTime
+	}
+
+	logger.Info(ctx, "✓ Adopted orphaned browser into instance: %s", instanceID)
+}
+
 // Start 启动浏览器
 func (m *Manager) Start(ctx context.Context) error {
 	m.mu.Lock()
@@ -256,6 +297,12 @@ func (m *Manager) Start(ctx context.Context) error {
 			Devtools(false).
 			Leakless(false)
 
+		// NoSandbox 配置
+		if defaultConfig.NoSandbox != nil && *defaultConfig.NoSandbox {
+			l = l.NoSandbox(true)
+			logger.Info(ctx, "NoSandbox enabled by configuration")
+		}
+
 		// 代理配置
 		if defaultConfig.Proxy != "" {
 			// 解析代理 URL，提取认证信息
@@ -322,8 +369,21 @@ func (m *Manager) Start(ctx context.Context) error {
 
 					// 清理可能存在的锁文件（在启动前）
 					logger.Info(ctx, "Checking and cleaning up lock files before launch...")
+					// 首先尝试杀死可能存在的孤儿 Chrome 进程（重启后残留的进程）
+					if err := m.killOrphanedChromeForDir(ctx, userDataDir); err != nil {
+						logger.Warn(ctx, "Failed to kill orphaned Chrome processes: %v", err)
+					}
+					// 然后清理锁文件
 					if err := m.cleanupSingletonLock(ctx, userDataDir); err != nil {
 						logger.Warn(ctx, "Failed to cleanup singleton lock: %v", err)
+					}
+
+					// 检查锁文件是否仍然存在（说明有进程正在持有它们）
+					if m.lockFilesStillExist(userDataDir) {
+						logger.Warn(ctx, "Lock files still exist after cleanup, killing orphaned Chrome processes...")
+						m.killChromeByUserDataDir(ctx, userDataDir)
+						time.Sleep(1 * time.Second)
+						m.cleanupSingletonLock(ctx, userDataDir)
 					}
 
 					l = l.UserDataDir(userDataDir)
@@ -335,41 +395,31 @@ func (m *Manager) Start(ctx context.Context) error {
 		}
 
 		logger.Info(ctx, "Starting browser process...")
-		// 启动浏览器
+		// 启动浏览器（失败后自动重试一次）
 		var err error
 		url, err = l.Launch()
 		if err != nil {
-			errMsg := err.Error()
-			logger.Error(ctx, "Failed to start browser, detailed error: %v", err)
+			logger.Error(ctx, "Failed to start browser: %v, attempting to kill orphaned processes and retry...", err)
 
-			// 如果是 SingletonLock 错误，尝试清理并给出提示
-			if m.config.Browser != nil && m.config.Browser.UserDataDir != "" && strings.Contains(errMsg, "SingletonLock") {
-				logger.Error(ctx, "Browser launch failed due to SingletonLock, attempting cleanup...")
+			// 杀死残留的 Chrome 进程并清理锁文件
+			if m.config.Browser != nil && m.config.Browser.UserDataDir != "" {
+				m.killChromeByUserDataDir(ctx, m.config.Browser.UserDataDir)
+			} else {
+				m.KillOrphanedChromeProcesses(ctx)
+			}
+			time.Sleep(2 * time.Second)
+			if m.config.Browser != nil && m.config.Browser.UserDataDir != "" {
 				m.cleanupSingletonLock(ctx, m.config.Browser.UserDataDir)
-				return fmt.Errorf("failed to launch browser (SingletonLock issue): %w\nTip: The lock files have been cleaned up. Please try starting the browser again", err)
 			}
 
-			// 检查是否是因为 Chrome 已经在运行
-			if strings.Contains(errMsg, "会话") || strings.Contains(errMsg, "session") || strings.Contains(errMsg, "already") {
-				logger.Error(ctx, "")
-				logger.Error(ctx, "❌ Error reason: Chrome browser is already running with the same user data directory")
-				logger.Error(ctx, "")
-				logger.Error(ctx, "Solution:")
-				logger.Error(ctx, "  1. Close all Chrome browser windows")
-				logger.Error(ctx, "  2. Open Task Manager and end all chrome.exe processes")
-				logger.Error(ctx, "  3. Then click the 'Start Browser' button again")
-				logger.Error(ctx, "")
-				logger.Error(ctx, "Or modify user_data_dir in config.toml to another directory")
-				logger.Error(ctx, "")
-				return fmt.Errorf("Chrome is already running with the same user data directory, please close all Chrome windows and try again")
+			// 重试启动
+			logger.Info(ctx, "Retrying browser launch...")
+			url, err = l.Launch()
+			if err != nil {
+				logger.Error(ctx, "Browser launch failed on retry: %v", err)
+				return fmt.Errorf("failed to start browser (tried killing orphaned processes): %w", err)
 			}
-
-			logger.Error(ctx, "Possible reasons:")
-			logger.Error(ctx, "  1. Incorrect Chrome path")
-			logger.Error(ctx, "  2. Insufficient permissions or invalid path for user data directory")
-			logger.Error(ctx, "  3. Chrome is being used by another process")
-			logger.Error(ctx, "  4. Blocked by system firewall or security software")
-			return fmt.Errorf("failed to start browser: %w", err)
+			logger.Info(ctx, "✓ Browser launched successfully on retry")
 		}
 
 		logger.Info(ctx, fmt.Sprintf("Browser control URL: %s", url))
@@ -597,6 +647,53 @@ func (m *Manager) IsInstanceRunning(instanceID string) bool {
 	return exists && runtime != nil && runtime.browser != nil
 }
 
+// SetInstanceHeadless sets the headless mode for an instance before it starts.
+func (m *Manager) SetInstanceHeadless(instanceID string, headless bool) {
+	if instanceID == "" {
+		instanceID = "default"
+	}
+	instance, err := m.db.GetBrowserInstance(instanceID)
+	if err != nil || instance == nil {
+		instance = &models.BrowserInstance{
+			ID:   instanceID,
+			Name: instanceID,
+			Type: "local",
+		}
+	}
+	instance.Headless = &headless
+	_ = m.db.SaveBrowserInstance(instance)
+}
+
+// SetInstanceHeadlessTemp temporarily overrides headless mode for one run.
+// Returns a restore function that reverts to the original value.
+func (m *Manager) SetInstanceHeadlessTemp(instanceID string, headless bool) func() {
+	if instanceID == "" {
+		instanceID = "default"
+	}
+	instance, err := m.db.GetBrowserInstance(instanceID)
+	if err != nil || instance == nil {
+		instance = &models.BrowserInstance{
+			ID:   instanceID,
+			Name: instanceID,
+			Type: "local",
+		}
+	}
+
+	origHeadless := instance.Headless
+
+	instance.Headless = &headless
+	_ = m.db.SaveBrowserInstance(instance)
+
+	return func() {
+		inst, err := m.db.GetBrowserInstance(instanceID)
+		if err != nil || inst == nil {
+			return
+		}
+		inst.Headless = origHeadless
+		_ = m.db.SaveBrowserInstance(inst)
+	}
+}
+
 // GetActivePage 获取当前活动页面
 func (m *Manager) GetActivePage() *rod.Page {
 	m.mu.Lock()
@@ -662,14 +759,24 @@ func (m *Manager) Status() map[string]interface{} {
 func (m *Manager) setPageWindow(page *rod.Page) {
 	ctx := context.Background()
 
-	// 获取屏幕尺寸
+	const (
+		defaultWindowWidth   = 1400
+		defaultWindowHeight  = 900
+		defaultViewportWidth = 1280
+		defaultViewportHeight = 800
+		minScreenWidth       = 1024
+		minScreenHeight      = 768
+	)
+
+	var windowWidth, windowHeight int
+	var viewportWidth, viewportHeight int
+
 	screenInfo, err := page.Eval(`() => ({
 		width: window.screen.availWidth,
 		height: window.screen.availHeight
 	})`)
 
-	var windowWidth, windowHeight int
-	var viewportWidth, viewportHeight int
+	useDefault := true
 
 	if err == nil && screenInfo != nil {
 		if info, ok := screenInfo.Value.Val().(map[string]interface{}); ok {
@@ -678,40 +785,37 @@ func (m *Manager) setPageWindow(page *rod.Page) {
 
 			logger.Info(ctx, "Detected screen size: %dx%d", screenWidth, screenHeight)
 
-			// 窗口大小设置为屏幕大小的 90%
-			windowWidth = int(float64(screenWidth) * 0.9)
-			windowHeight = int(float64(screenHeight) * 0.9)
-
-			// viewport 大小为窗口大小减去浏览器边框和工具栏 (约 120 像素宽度, 100 像素高度)
-			viewportWidth = windowWidth - 120
-			viewportHeight = windowHeight - 100
-
-			logger.Info(ctx, "Calculated window size: %dx%d", windowWidth, windowHeight)
-			logger.Info(ctx, "Calculated viewport size: %dx%d", viewportWidth, viewportHeight)
-		} else {
-			logger.Warn(ctx, "Failed to parse screen info, using default sizes")
-			windowWidth = 1400
-			windowHeight = 900
-			viewportWidth = 1280
-			viewportHeight = 800
+			if screenWidth >= minScreenWidth && screenHeight >= minScreenHeight {
+				windowWidth = int(float64(screenWidth) * 0.9)
+				windowHeight = int(float64(screenHeight) * 0.9)
+				viewportWidth = windowWidth - 120
+				viewportHeight = windowHeight - 100
+				useDefault = false
+			} else {
+				logger.Warn(ctx, "Screen size %dx%d is too small (likely headless/virtual), using default viewport", screenWidth, screenHeight)
+			}
 		}
 	} else {
-		logger.Warn(ctx, "Failed to get screen size: %v, using default sizes", err)
-		windowWidth = 1400
-		windowHeight = 900
-		viewportWidth = 1280
-		viewportHeight = 800
+		logger.Warn(ctx, "Failed to get screen size: %v", err)
 	}
 
-	// 设置浏览器窗口（外壳）
+	if useDefault {
+		windowWidth = defaultWindowWidth
+		windowHeight = defaultWindowHeight
+		viewportWidth = defaultViewportWidth
+		viewportHeight = defaultViewportHeight
+	}
+
+	logger.Info(ctx, "Calculated window size: %dx%d", windowWidth, windowHeight)
+	logger.Info(ctx, "Calculated viewport size: %dx%d", viewportWidth, viewportHeight)
+
 	page.MustSetWindow(0, 0, windowWidth, windowHeight)
 
-	// 设置页面 viewport（CSS 布局尺寸）
 	page.MustSetViewport(
-		viewportWidth,  // width
-		viewportHeight, // height
-		1,              // deviceScaleFactor
-		false,          // desktop
+		viewportWidth,
+		viewportHeight,
+		1,
+		false,
 	)
 }
 
@@ -726,6 +830,9 @@ func (m *Manager) OpenPage(url string, language string, instanceID string, norec
 			err = fmt.Errorf("failed to open page: browser connection may be closed (panic: %v)", r)
 		}
 	}()
+
+	// 自动补全 URL schema
+	url = normalizeURLSchema(url)
 
 	var noRecord bool
 	if len(norecord) > 0 {
@@ -1040,6 +1147,12 @@ func (m *Manager) PlayScript(ctx context.Context, script *models.Script, instanc
 			logger.Error(ctx, "Panic in PlayScript: %v", r)
 			err = fmt.Errorf("failed to play script: browser connection may be closed (panic: %v)", r)
 			result = nil
+		}
+
+		if err != nil && page != nil {
+			if closeErr := page.Close(); closeErr != nil {
+				logger.Warn(ctx, "Failed to close playback page after error: %v", closeErr)
+			}
 			page = nil
 		}
 	}()
@@ -1458,14 +1571,40 @@ func (m *Manager) getDefaultBrowserConfig() *models.BrowserConfig {
 	// 如果是无GUI环境（Docker、Linux服务器等），默认使用 headless 模式
 	headless := isHeadlessEnvironment()
 
+	// Linux 下默认启用 NoSandbox，避免权限问题导致启动失败
+	noSandbox := runtime.GOOS == "linux"
+
 	// 记录环境检测结果
 	osType := runtime.GOOS
 	display := os.Getenv("DISPLAY")
 	waylandDisplay := os.Getenv("WAYLAND_DISPLAY")
 
 	logger.Info(context.Background(),
-		"detected browser environment: OS=%s, DISPLAY=%s, WAYLAND_DISPLAY=%s, headless=%v",
-		osType, display, waylandDisplay, headless)
+		"detected browser environment: OS=%s, DISPLAY=%s, WAYLAND_DISPLAY=%s, headless=%v, noSandbox=%v",
+		osType, display, waylandDisplay, headless, noSandbox)
+
+	launchArgs := []string{
+		"disable-blink-features=AutomationControlled",
+		"excludeSwitches=enable-automation",
+		"no-first-run",
+		"no-default-browser-check",
+		"window-size=1920,1080",
+		"start-maximized",
+	}
+
+	// 防止后台节流的关键参数（对所有模式都需要，特别是 Windows 上后台窗口会被节流导致 WebSocket 断开）
+	launchArgs = append(launchArgs,
+		"disable-background-timer-throttling",
+		"disable-backgrounding-occluded-windows",
+		"disable-renderer-backgrounding",
+	)
+
+	if headless {
+		launchArgs = append(launchArgs,
+			"disable-ipc-flooding-protection",
+			"enable-features=NetworkService,NetworkServiceInProcess",
+		)
+	}
 
 	return &models.BrowserConfig{
 		ID:          "default",
@@ -1475,23 +1614,49 @@ func (m *Manager) getDefaultBrowserConfig() *models.BrowserConfig {
 		UserAgent:   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
 		UseStealth:  &useStealth,
 		Headless:    &headless,
-		LaunchArgs: []string{
-			"disable-blink-features=AutomationControlled",
-			"excludeSwitches=enable-automation",
-			"no-first-run",
-			"no-default-browser-check",
-			"window-size=1920,1080",
-			"start-maximized",
-		},
-		IsDefault: true,
-		CreatedAt: time.Now(),
-		UpdatedAt: time.Now(),
+		NoSandbox:   &noSandbox,
+		LaunchArgs:  launchArgs,
+		IsDefault:   true,
+		CreatedAt:   time.Now(),
+		UpdatedAt:   time.Now(),
 	}
 }
 
 // ==================== 多实例管理 ====================
 
 // checkBrowserConnection 检查浏览器连接是否仍然有效
+// normalizeURLSchema 自动补全 URL 的 schema（http/https）
+// localhost 和 127.0.0.1 补 http，其余补 https
+func normalizeURLSchema(rawURL string) string {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return rawURL
+	}
+
+	// 已经有 schema 则不处理
+	lower := strings.ToLower(rawURL)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") ||
+		strings.HasPrefix(lower, "file://") || strings.HasPrefix(lower, "data:") ||
+		strings.HasPrefix(lower, "about:") || strings.HasPrefix(lower, "chrome://") {
+		return rawURL
+	}
+
+	// 提取 host 部分（去掉 path/port）
+	host := rawURL
+	if idx := strings.Index(host, "/"); idx != -1 {
+		host = host[:idx]
+	}
+	if idx := strings.Index(host, ":"); idx != -1 {
+		host = host[:idx]
+	}
+	host = strings.ToLower(host)
+
+	if host == "localhost" || host == "127.0.0.1" || host == "0.0.0.0" || host == "::1" {
+		return "http://" + rawURL
+	}
+	return "https://" + rawURL
+}
+
 func checkBrowserConnection(browser *rod.Browser) error {
 	if browser == nil {
 		return fmt.Errorf("browser is nil")
@@ -1514,10 +1679,15 @@ func checkBrowserConnection(browser *rod.Browser) error {
 // 这些锁文件在 Chrome 异常退出时可能没有被清理，导致无法启动新实例
 func (m *Manager) cleanupSingletonLock(ctx context.Context, userDataDir string) error {
 	// Chrome 在用户数据目录中创建的锁文件
+	// Linux: SingletonLock, SingletonCookie, SingletonSocket
+	// Windows: lockfile
+	// Stale debug port file: DevToolsActivePort
 	lockFiles := []string{
 		"SingletonLock",
 		"SingletonCookie",
 		"SingletonSocket",
+		"lockfile",          // Windows Chrome lock file
+		"DevToolsActivePort", // Stale debug port info (prevents reconnection confusion)
 	}
 
 	var cleanedFiles []string
@@ -1558,6 +1728,179 @@ func (m *Manager) cleanupSingletonLock(ctx context.Context, userDataDir string) 
 
 	if len(failedFiles) > 0 {
 		logger.Warn(ctx, "Failed to clean some lock files: %v (may need manual cleanup or process is still running)", failedFiles)
+	}
+
+	return nil
+}
+
+// lockFilesStillExist checks if Chrome lock files exist in the user data directory.
+// Returns true if any lock file is present (indicating a Chrome process may be holding them).
+func (m *Manager) lockFilesStillExist(userDataDir string) bool {
+	for _, name := range []string{"SingletonLock", "SingletonSocket", "lockfile"} {
+		if _, err := os.Stat(filepath.Join(userDataDir, name)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// killChromeByUserDataDir kills Chrome processes associated with the given user data directory.
+// It works on both Windows and Unix systems. Unlike KillOrphanedChromeProcesses which uses
+// m.config.Browser.UserDataDir, this method accepts an explicit directory parameter.
+func (m *Manager) killChromeByUserDataDir(ctx context.Context, userDataDir string) {
+	if userDataDir == "" {
+		return
+	}
+
+	dirName := filepath.Base(userDataDir)
+	logger.Info(ctx, "[killChromeByUserDataDir] Killing Chrome processes using data dir: %s", dirName)
+
+	if runtime.GOOS == "windows" {
+		_ = m.killOrphanedChromeWindows(ctx, userDataDir, dirName)
+	} else {
+		_ = m.killOrphanedChromeUnix(ctx, userDataDir, dirName)
+	}
+}
+
+// KillOrphanedChromeProcesses finds and kills Chrome processes that are using
+// the configured user data directory. This is used as a last resort when lock
+// files cannot be removed because a Chrome process from a previous session is
+// still running and holding them.
+func (m *Manager) KillOrphanedChromeProcesses(ctx context.Context) error {
+	userDataDir := ""
+	if m.config.Browser != nil {
+		userDataDir = m.config.Browser.UserDataDir
+	}
+	return m.killOrphanedChromeForDir(ctx, userDataDir)
+}
+
+// killOrphanedChromeForDir kills orphaned Chrome processes for a specific user data directory.
+// This is the core function that can be called with any userDataDir parameter.
+func (m *Manager) killOrphanedChromeForDir(ctx context.Context, userDataDir string) error {
+	if userDataDir == "" {
+		return fmt.Errorf("user data dir is not configured")
+	}
+
+	// Use the base directory name for matching in process command lines.
+	// e.g. "chrome_user_data" — safe for pattern matching, no special chars.
+	dirName := filepath.Base(userDataDir)
+	logger.Info(ctx, "[killOrphanedChrome] Looking for Chrome processes using data dir pattern: %s", dirName)
+
+	if runtime.GOOS == "windows" {
+		return m.killOrphanedChromeWindows(ctx, userDataDir, dirName)
+	}
+	return m.killOrphanedChromeUnix(ctx, userDataDir, dirName)
+}
+
+// killOrphanedChromeWindows kills orphaned Chrome processes on Windows.
+func (m *Manager) killOrphanedChromeWindows(ctx context.Context, userDataDir, dirName string) error {
+	// Step 1: Use WMIC to list all chrome.exe processes with their command lines.
+	// WMIC output format (CSV): Node,CommandLine,ProcessId
+	cmd := exec.Command("wmic", "process", "where", "name='chrome.exe'", "get", "processid,commandline", "/format:csv")
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		logger.Warn(ctx, "[killOrphanedChrome] WMIC query failed: %v (output: %s), falling back to taskkill", err, strings.TrimSpace(string(output)))
+		return m.killAllChromeWindows(ctx)
+	}
+
+	outputStr := string(output)
+	logger.Info(ctx, "[killOrphanedChrome] WMIC returned %d bytes of process info", len(outputStr))
+
+	// Step 2: Parse output to find PIDs whose command line contains our user data dir name.
+	var killedPIDs []string
+	scanner := bufio.NewScanner(strings.NewReader(outputStr))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "Node,") {
+			continue
+		}
+
+		// Normalize slashes for matching (Chrome may use / or \)
+		normalizedLine := strings.ReplaceAll(line, "/", "\\")
+		if !strings.Contains(normalizedLine, dirName) && !strings.Contains(line, dirName) {
+			continue
+		}
+
+		// Extract PID — last CSV field
+		parts := strings.Split(line, ",")
+		if len(parts) < 2 {
+			continue
+		}
+		pidStr := strings.TrimSpace(parts[len(parts)-1])
+		if pidStr == "" || pidStr == "ProcessId" {
+			continue
+		}
+		if _, err := strconv.Atoi(pidStr); err != nil {
+			continue // not a valid PID
+		}
+
+		logger.Info(ctx, "[killOrphanedChrome] Found matching Chrome process PID: %s", pidStr)
+		killCmd := exec.Command("taskkill", "/F", "/PID", pidStr)
+		killOutput, killErr := killCmd.CombinedOutput()
+		if killErr != nil {
+			logger.Warn(ctx, "[killOrphanedChrome] Failed to kill PID %s: %v (%s)", pidStr, killErr, strings.TrimSpace(string(killOutput)))
+		} else {
+			killedPIDs = append(killedPIDs, pidStr)
+			logger.Info(ctx, "[killOrphanedChrome] ✓ Killed Chrome PID: %s", pidStr)
+		}
+	}
+
+	if len(killedPIDs) > 0 {
+		logger.Info(ctx, "[killOrphanedChrome] Successfully killed %d Chrome process(es): %v", len(killedPIDs), killedPIDs)
+		return nil
+	}
+
+	// If WMIC didn't find matching processes but lockfile is still held, try killing all Chrome.
+	lockPath := filepath.Join(userDataDir, "lockfile")
+	if _, err := os.Stat(lockPath); err == nil {
+		logger.Warn(ctx, "[killOrphanedChrome] No matching processes found via WMIC, but lockfile exists. Falling back to kill all Chrome.")
+		return m.killAllChromeWindows(ctx)
+	}
+
+	logger.Info(ctx, "[killOrphanedChrome] No orphaned Chrome processes found")
+	return nil
+}
+
+// killAllChromeWindows kills ALL chrome.exe processes — used as a last resort.
+func (m *Manager) killAllChromeWindows(ctx context.Context) error {
+	logger.Warn(ctx, "[killOrphanedChrome] ⚠ Killing ALL Chrome processes (last resort)")
+	cmd := exec.Command("taskkill", "/F", "/IM", "chrome.exe", "/T")
+	output, err := cmd.CombinedOutput()
+	outputStr := strings.TrimSpace(string(output))
+	if err != nil {
+		lower := strings.ToLower(outputStr)
+		if strings.Contains(lower, "not found") || strings.Contains(lower, "没有找到") || strings.Contains(lower, "no running") {
+			logger.Info(ctx, "[killOrphanedChrome] No Chrome processes found")
+			return nil
+		}
+		logger.Warn(ctx, "[killOrphanedChrome] taskkill error: %v, output: %s", err, outputStr)
+		return fmt.Errorf("taskkill failed: %w (output: %s)", err, outputStr)
+	}
+	logger.Info(ctx, "[killOrphanedChrome] taskkill output: %s", outputStr)
+	return nil
+}
+
+// killOrphanedChromeUnix kills orphaned Chrome processes on Linux/macOS.
+func (m *Manager) killOrphanedChromeUnix(ctx context.Context, userDataDir, dirName string) error {
+	// Try fuser to kill processes holding lock files
+	for _, lockName := range []string{"SingletonLock", "lockfile"} {
+		lockPath := filepath.Join(userDataDir, lockName)
+		if _, err := os.Stat(lockPath); err != nil {
+			continue
+		}
+		cmd := exec.Command("fuser", "-k", lockPath)
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			logger.Warn(ctx, "[killOrphanedChrome] fuser -k %s failed: %v (%s)", lockName, err, strings.TrimSpace(string(output)))
+		} else {
+			logger.Info(ctx, "[killOrphanedChrome] ✓ Killed process holding %s", lockName)
+		}
+	}
+
+	// Also try pkill with matching pattern
+	cmd := exec.Command("pkill", "-f", fmt.Sprintf("chrome.*%s", dirName))
+	if output, err := cmd.CombinedOutput(); err != nil {
+		logger.Info(ctx, "[killOrphanedChrome] pkill result: %v (%s)", err, strings.TrimSpace(string(output)))
 	}
 
 	return nil
@@ -1661,6 +2004,20 @@ func (m *Manager) StartInstance(ctx context.Context, instanceID string) error {
 
 // startInstanceInternal 内部启动函数，调用者必须已持有锁
 func (m *Manager) startInstanceInternal(ctx context.Context, instanceID string) error {
+	// 空 instanceID 回退：优先使用当前实例，否则查找默认实例
+	if instanceID == "" {
+		if m.currentInstanceID != "" {
+			instanceID = m.currentInstanceID
+		} else {
+			defaultInst, err := m.db.GetDefaultBrowserInstance()
+			if err != nil {
+				return fmt.Errorf("no instance ID specified and no default instance found: %w", err)
+			}
+			instanceID = defaultInst.ID
+			logger.Info(ctx, "No instance ID specified, using default instance: %s (%s)", defaultInst.Name, defaultInst.ID)
+		}
+	}
+
 	// 检查实例是否已启动
 	if runtime, exists := m.instances[instanceID]; exists && runtime != nil {
 		return fmt.Errorf("instance %s is already running", instanceID)
@@ -1740,6 +2097,16 @@ func (m *Manager) startInstanceInternal(ctx context.Context, instanceID string) 
 			Devtools(false).
 			Leakless(false)
 
+		// NoSandbox 配置：优先使用实例配置，否则回退到默认配置
+		noSandbox := instance.NoSandbox
+		if noSandbox == nil && m.defaultBrowserConfig != nil {
+			noSandbox = m.defaultBrowserConfig.NoSandbox
+		}
+		if noSandbox != nil && *noSandbox {
+			l = l.NoSandbox(true)
+			logger.Info(ctx, "NoSandbox enabled by configuration")
+		}
+
 		// 设置代理
 		if instance.Proxy != "" {
 			// 解析代理 URL，提取认证信息
@@ -1772,6 +2139,25 @@ func (m *Manager) startInstanceInternal(ctx context.Context, instanceID string) 
 				"window-size=1920,1080",
 				"start-maximized",
 			}
+		}
+
+		// 防止后台节流的关键参数（对所有模式都需要，特别是 Windows 上后台窗口会被节流导致 WebSocket 断开）
+		antiThrottlingArgs := []string{
+			"disable-background-timer-throttling",
+			"disable-backgrounding-occluded-windows",
+			"disable-renderer-backgrounding",
+		}
+		launchArgs = append(launchArgs, antiThrottlingArgs...)
+		logger.Info(ctx, "Added anti-throttling flags for background stability")
+
+		// headless 模式下追加额外的优化参数
+		if headless {
+			headlessArgs := []string{
+				"disable-ipc-flooding-protection",
+				"enable-features=NetworkService,NetworkServiceInProcess",
+			}
+			launchArgs = append(launchArgs, headlessArgs...)
+			logger.Info(ctx, "Headless mode detected, added additional headless flags")
 		}
 
 		for _, arg := range launchArgs {
@@ -1828,8 +2214,21 @@ func (m *Manager) startInstanceInternal(ctx context.Context, instanceID string) 
 			} else {
 				// 主动清理可能存在的锁文件（在启动前）
 				logger.Info(ctx, "Checking and cleaning up lock files before launch...")
+				// 首先尝试杀死可能存在的孤儿 Chrome 进程（重启后残留的进程）
+				if err := m.killOrphanedChromeForDir(ctx, instance.UserDataDir); err != nil {
+					logger.Warn(ctx, "Failed to kill orphaned Chrome processes for instance: %v", err)
+				}
+				// 然后清理锁文件
 				if err := m.cleanupSingletonLock(ctx, instance.UserDataDir); err != nil {
 					logger.Warn(ctx, "Failed to cleanup singleton lock: %v", err)
+				}
+
+				// 检查锁文件是否仍然存在（说明有进程正在持有它们）
+				if m.lockFilesStillExist(instance.UserDataDir) {
+					logger.Warn(ctx, "Lock files still exist after cleanup, killing orphaned Chrome processes...")
+					m.killChromeByUserDataDir(ctx, instance.UserDataDir)
+					time.Sleep(1 * time.Second)
+					m.cleanupSingletonLock(ctx, instance.UserDataDir)
 				}
 
 				l = l.UserDataDir(instance.UserDataDir)
@@ -1837,16 +2236,31 @@ func (m *Manager) startInstanceInternal(ctx context.Context, instanceID string) 
 			}
 		}
 
-		// 启动浏览器
+		// 启动浏览器（失败后自动重试一次）
+		logger.Info(ctx, "[startInstanceInternal] Launching Chrome...")
 		url, err = l.Launch()
 		if err != nil {
-			// 如果启动失败，尝试再次清理锁文件并给出提示
-			if instance.UserDataDir != "" && strings.Contains(err.Error(), "SingletonLock") {
-				logger.Error(ctx, "Browser launch failed due to SingletonLock, attempting cleanup...")
-				m.cleanupSingletonLock(ctx, instance.UserDataDir)
-				return fmt.Errorf("failed to launch browser (SingletonLock issue): %w\nTip: The lock files have been cleaned up. Please try starting the instance again", err)
+			logger.Error(ctx, "[startInstanceInternal] Chrome launch failed: %v, attempting to kill orphaned processes and retry...", err)
+
+			// 杀死残留的 Chrome 进程并清理锁文件
+			if instance.UserDataDir != "" {
+				m.killChromeByUserDataDir(ctx, instance.UserDataDir)
+			} else {
+				m.KillOrphanedChromeProcesses(ctx)
 			}
-			return fmt.Errorf("failed to launch browser: %w", err)
+			time.Sleep(2 * time.Second)
+			if instance.UserDataDir != "" {
+				m.cleanupSingletonLock(ctx, instance.UserDataDir)
+			}
+
+			// 重试启动
+			logger.Info(ctx, "[startInstanceInternal] Retrying Chrome launch...")
+			url, err = l.Launch()
+			if err != nil {
+				logger.Error(ctx, "[startInstanceInternal] Chrome launch failed on retry: %v", err)
+				return fmt.Errorf("failed to launch browser (tried killing orphaned processes): %w", err)
+			}
+			logger.Info(ctx, "[startInstanceInternal] ✓ Chrome launched successfully on retry")
 		}
 
 		browser = rod.New().ControlURL(url)
@@ -1929,6 +2343,36 @@ func (m *Manager) startInstanceInternal(ctx context.Context, instanceID string) 
 	}
 	if err := grantPermissions.Call(browser); err != nil {
 		logger.Warn(ctx, "Failed to grant clipboard permissions: %v", err)
+	}
+
+	// 加载保存的 Cookie 到浏览器实例
+	if m.db != nil {
+		cookieStore, err := m.db.GetCookies("browser")
+		if err == nil && cookieStore != nil && len(cookieStore.Cookies) > 0 {
+			// 将 NetworkCookie 转换为 NetworkCookieParam
+			cookieParams := make([]*proto.NetworkCookieParam, 0, len(cookieStore.Cookies))
+			for _, cookie := range cookieStore.Cookies {
+				cookieParams = append(cookieParams, &proto.NetworkCookieParam{
+					Name:     cookie.Name,
+					Value:    cookie.Value,
+					Domain:   cookie.Domain,
+					Path:     cookie.Path,
+					Secure:   cookie.Secure,
+					HTTPOnly: cookie.HTTPOnly,
+					SameSite: cookie.SameSite,
+					Expires:  cookie.Expires,
+				})
+			}
+
+			// 设置 Cookie 到浏览器
+			if err := browser.SetCookies(cookieParams); err != nil {
+				logger.Warn(ctx, "Failed to set Cookie: %v", err)
+			} else {
+				logger.Info(ctx, "✓ Loaded %d saved Cookies to browser instance", len(cookieParams))
+			}
+		} else {
+			logger.Info(ctx, "No saved Cookies found")
+		}
 	}
 
 	// 创建运行时信息

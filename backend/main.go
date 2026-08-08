@@ -15,6 +15,8 @@ import (
 
 	"github.com/browserwing/browserwing/agent"
 	"github.com/browserwing/browserwing/api"
+	"github.com/browserwing/browserwing/builtin"
+	"github.com/browserwing/browserwing/cli"
 	"github.com/browserwing/browserwing/config"
 	"github.com/browserwing/browserwing/llm"
 	"github.com/browserwing/browserwing/mcp"
@@ -29,13 +31,19 @@ import (
 
 // 构建信息变量，通过Makefile的LDFLAGS注入
 var (
-	Version   = "v0.1.0"
+	Version   = "v1.1.0"
 	BuildTime = ""
 	GoVersion = ""
 )
 
 func main() {
-	// 命令行参数
+	// CLI subcommands: run, list, help — handled before flag parsing
+	cli.Version = Version
+	if cli.Execute(os.Args) {
+		return
+	}
+
+	// 命令行参数（serve 模式）
 	port := flag.String("port", "", "Server port (default: 8080)")
 	host := flag.String("host", "", "Server host (default: 0.0.0.0)")
 	configPath := flag.String("config", "config.toml", "Path to config file (default: config.toml)")
@@ -97,6 +105,9 @@ func main() {
 	} else {
 		log.Println("✓ System prompts checked and updated")
 	}
+
+	// 加载内置脚本（首次运行时自动导入）
+	builtin.LoadBuiltinScripts(db)
 
 	// 初始化默认浏览器实例
 	err = initDefaultBrowserInstance(db, cfg)
@@ -163,14 +174,26 @@ func main() {
 	// 将 Agent 管理器注入到浏览器管理器
 	browserManager.SetAgentManager(agentManager)
 
+	// 初始化 AI 探索器
+	explorer := browser.NewExplorer(browserManager, db)
+	explorer.SetAgentManager(agentManager)
+	explorer.SetExecutorRecorder(mcpServer.GetExecutor())
+	log.Println("✓ AI Explorer initialized successfully")
+
 	// 创建HTTP处理器
 	handler := api.NewHandler(db, browserManager, cfg, llmManager)
+
+	// 注入版本信息
+	handler.SetVersionInfo(Version, BuildTime, GoVersion)
 
 	// 将 MCP 服务器实例注入到 Handler
 	handler.SetMCPServer(mcpServer)
 
 	// 将 Agent 管理器注入到 Handler (用于 LLM 配置更新后的热加载)
 	handler.SetAgentManager(agentManager)
+
+	// 将 AI 探索器注入到 Handler
+	handler.SetExplorer(explorer)
 
 	// 初始化定时任务执行器（使用真实的浏览器管理器和 Agent 管理器）
 	scriptPlayer := scheduler.NewRealScriptPlayer(db, browserManager)
